@@ -1,238 +1,195 @@
+// ytd downloads a YouTube video as an mp4 file.
+//
+//	ytd [-max 1080] [-o folder] <video link or id>
 package main
 
 import (
 	"bytes"
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"io"
-	"log"
-	"mime"
+	"net/http"
+	"net/url"
 	"os"
-	"runtime"
-
-	//"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
 
-	"github.com/mitchellh/ioprogress"
-
-	"github.com/dougwatson/youtube/v2"
+	"github.com/dougwatson/ytd/youtube"
 )
 
-const defaultExtension = ".mov"
-
-// Rely on hardcoded canonical mime types, as the ones provided by Go aren't exhaustive [1].
-// This seems to be a recurring problem for youtube downloaders, see [2].
-// The implementation is based on mozilla's list [3], IANA [4] and Youtube's support [5].
-// [1] https://github.com/golang/go/blob/ed7888aea6021e25b0ea58bcad3f26da2b139432/src/mime/type.go#L60
-// [2] https://github.com/ZiTAL/youtube-dl/blob/master/mime.types
-// [3] https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types/Common_types
-// [4] https://www.iana.org/assignments/media-types/media-types.xhtml#video
-// [5] https://support.google.com/youtube/troubleshooter/2888402?hl=en
-var canonicals = map[string]string{
-	"video/quicktime":  ".mov",
-	"video/x-msvideo":  ".avi",
-	"video/x-matroska": ".mkv",
-	"video/mpeg":       ".mpeg",
-	"video/webm":       ".webm",
-	"video/3gpp2":      ".3g2",
-	"video/x-flv":      ".flv",
-	"video/3gpp":       ".3gp",
-	"video/mp4":        ".mp4",
-	"video/ogg":        ".ogv",
-	"video/mp2t":       ".ts",
-}
-
-// Downloader offers high level functions to download videos into files
-type Downloader struct {
-	youtube.Client
-	OutputDir string // optional directory to store the files
-}
-
-var testDownloader = func() (dl Downloader) {
-	dl.OutputDir = "download_test"
-	dl.Debug = true
-	return
-}()
-
-func (dl *Downloader) logf(format string, v ...interface{}) {
-	if dl.Debug {
-		log.Printf(format, v...)
-	}
-}
+// pieceSize is how much of a file is asked for at a time. YouTube refuses large pieces, and
+// several at once.
+const pieceSize = 1_000_000
 
 func main() {
-	ctx := context.Background()
-	videoCode := "446E-r0rXHI" //"KpDd7pQRKHI"
-	if len(os.Args) > 0 {
-		//skip first arg cause it's the program name
-		videoCode = os.Args[1] //Qwe6qXFTdgc
+	maxHeight := flag.Int("max", 1080, "the largest picture `height` to download, such as 720 or 2160")
+	folder := flag.String("o", "downloads", "the `folder` to save the video in")
+	flag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: ytd [options] <video link or id>")
+		flag.PrintDefaults()
 	}
-	fmt.Printf("videoCode=%v\n\n", videoCode)
-	fmt.Printf("os.Args==%#v\n\n", os.Args)
-
-	video, err := testDownloader.Client.GetVideoContext(ctx, videoCode) //youtube.com
+	flag.Parse()
+	if flag.NArg() != 1 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	file, err := download(ctx, flag.Arg(0), *maxHeight, *folder)
 	if err != nil {
-		println("HERE")
-		panic(err)
+		fmt.Fprintln(os.Stderr, "ytd:", err)
+		os.Exit(1)
 	}
-	println("main.go main() about to Download ======================================================================")
-	//testDownloader.DownloadComposite(ctx, "", video, "hd1080", "mp4")
-	printQuality(video)
-	last := len(video.Formats) - 1
-	println("about to download")
-	testDownloader.Download(ctx, video, &video.Formats[last], "")
-	//testDownloader.Download(ctx, video, "hd720", "")
-}
-func printQuality(arr *youtube.Video) {
-
-	for i, val := range arr.Formats {
-		fmt.Printf("quality[%v]=%v\n", i, val.Quality)
-		//if list[i].Quality == quality || list[i].QualityLabel == quality {
-		//      return &list[i]
-		//}
-	}
+	fmt.Println("Saved", file)
 }
 
-// Download : Starting download video by arguments.
-func (dl *Downloader) Download(ctx context.Context, v *youtube.Video, format *youtube.Format, outputFile string) error {
-	dl.logf("Video '%s' - Quality '%s' - Codec '%s'", v.Title, format.QualityLabel, format.MimeType)
-	destFile, err := dl.getOutputFile(v, format, outputFile)
+// download saves a video in folder and returns the name of the file.
+func download(ctx context.Context, link string, maxHeight int, folder string) (string, error) {
+	client := youtube.Client{MaxRoutines: 1, ChunkSize: pieceSize}
+	if proxy := os.Getenv("PROXY"); proxy != "" && runtime.GOOS == "js" {
+		client.HTTPClient = &http.Client{Transport: viaProxy(proxy)}
+	}
+	video, err := client.GetVideoContext(ctx, link)
 	if err != nil {
-		return err
+		return "", err
 	}
-
-	dl.logf("Download to file=%s", destFile)
-	//return dl.videoDLWorker(ctx, out, v, format)
-	return dl.videoDLWorker(ctx, destFile, v, format)
-}
-func SanitizeFilename(fileName string) string {
-	// Characters not allowed on mac
-	//	:/
-	// Characters not allowed on linux
-	//	/
-	// Characters not allowed on windows
-	//	<>:"/\|?*
-
-	// Ref https://docs.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions
-
-	fileName = regexp.MustCompile(`[:/<>\:"\\|?*]`).ReplaceAllString(fileName, "")
-	fileName = regexp.MustCompile(`\s+`).ReplaceAllString(fileName, " ")
-
-	return fileName
-}
-func pickIdealFileExtension(mediaType string) string {
-	mediaType, _, err := mime.ParseMediaType(mediaType)
+	picture, sound, err := pickFormats(video.Formats, maxHeight)
 	if err != nil {
-		return defaultExtension
+		return "", err
 	}
+	fmt.Printf("%s (%v, %s)\n", video.Title, video.Duration, picture.QualityLabel)
 
-	if extension, ok := canonicals[mediaType]; ok {
-		return extension
+	// YouTube has the picture and the sound in separate files.
+	pictureFile, err := fetch(ctx, &client, video, picture, "picture")
+	if err != nil {
+		return "", err
 	}
-
-	// Our last resort is to ask the operating system, but these give multiple results and are rarely canonical.
-	extensions, err := mime.ExtensionsByType(mediaType)
-	if err != nil || extensions == nil {
-		return defaultExtension
+	soundFile, err := fetch(ctx, &client, video, sound, "sound")
+	if err != nil {
+		return "", err
 	}
-
-	return extensions[0]
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		return "", err
+	}
+	// Under another name until it is complete.
+	file := filepath.Join(folder, fileName(video.Title, video.ID))
+	out, err := os.Create(file + ".part")
+	if err != nil {
+		return "", err
+	}
+	err = errors.Join(join(out, pictureFile, soundFile), out.Close())
+	if err != nil {
+		os.Remove(out.Name())
+		return "", err
+	}
+	return file, os.Rename(out.Name(), file)
 }
 
-func (dl *Downloader) videoDLWorker(ctx context.Context, destFile string, video *youtube.Video, format *youtube.Format) error {
-	url, err := dl.GetStreamURL(video, format)
+// viaProxy puts the address of a proxy in front of every address. In GoCoder a program runs
+// in a web page, which cannot fetch from YouTube itself.
+type viaProxy string
+
+func (p viaProxy) RoundTrip(r *http.Request) (*http.Response, error) {
+	address, err := url.Parse(string(p) + r.URL.String())
 	if err != nil {
-		return err
+		return nil, err
 	}
-	fmt.Printf("videoDLWorker url=%v", url)
-	stream, size, err := dl.GetStreamContext(ctx, video, format)
-	if err != nil {
-		println("HERE main.go videoDLWorker 1 err=", err)
-		return err
-	}
+	r = r.Clone(r.Context())
+	r.URL, r.Host = address, ""
+	return http.DefaultTransport.RoundTrip(r)
+}
 
-	fmt.Printf("videoDLWorker url=%v\n", url)
-	domEdit := os.Getenv("DOM")
-	fmt.Printf("os.Getenv(\"DOM\")=%v\n\n", domEdit)
-	//document.querySelector("#outputWindow").style.display = 'none'
-	runRemote(domEdit, []string{"outputWindow", "style", "display: none;"})
-	runRemote(domEdit, []string{"videoPlayer", "src", url})
-	//return err
-
-	//	bar := defaultBytes(
-	//		-1,
-	//		"downloading",
-	//	)
-
-	// Create the progress reader
-	progressR := &ioprogress.Reader{
-		Reader: stream,
-		Size:   size,
-	}
-	//write to buffer instead of file
-	var b bytes.Buffer
-	fmt.Printf("size: %v progressR=%#v\n", size, progressR)
-
-	_, err = io.Copy(&b, progressR)
-	if err != nil {
-		//print the response Content-Length header
-		fmt.Println("progressR.size=", progressR.Size, "err=", err)
-	}
-
-	//command line amd64 version
-	//if dl.OutputDir != "" {
-	if runtime.GOARCH == "wasm" {
-		println("web browser wasm version")
-
-		fs, err := GetFS()
-		if err != nil {
-			println("error getting fs=", err)
+// pickFormats returns the best picture that is not higher than maxHeight, and the best sound.
+// It only takes H.264 and AAC, which every player knows, unless there is no such picture.
+func pickFormats(formats youtube.FormatList, maxHeight int) (picture, sound *youtube.Format, err error) {
+	better := func(f, than *youtube.Format) bool {
+		if than == nil {
+			return true
 		}
-		fs.AddFile("home/destFile2.mp4", b.String())
-
-	} else {
-		println("command line amd64 version")
-		err = os.MkdirAll(dl.OutputDir, 0o755)
-		if err != nil {
-			println("error making dir=", err)
-			return fmt.Errorf("error creating directory: %w", err)
+		if f.Height != than.Height {
+			return f.Height > than.Height
 		}
-
-		out, err := os.Create(destFile) // Create output file
-		if err != nil {
-			return fmt.Errorf("error creating file: %w", err)
+		if a, b := strings.Contains(f.MimeType, "avc1"), strings.Contains(than.MimeType, "avc1"); a != b {
+			return a
 		}
-		defer out.Close()
-		_, err = out.Write(b.Bytes())
-		if err != nil {
-			return fmt.Errorf("error writing to file: %w", err)
-		}
+		return f.Bitrate > than.Bitrate
 	}
-	return nil
-}
-func (dl *Downloader) getOutputFile(v *youtube.Video, format *youtube.Format, outputFile string) (string, error) {
-	if outputFile == "" {
-		outputFile = SanitizeFilename(v.Title)
-		outputFile += pickIdealFileExtension(format.MimeType)
-	}
-
-	/*
-		if dl.OutputDir != "" {
-			//		if err := os.MkdirAll(dl.OutputDir, 0o755); err != nil {
-			fs, err := GetFS()
-			if err != nil {
-				println("error getting fs=", err)
+	original := func(f *youtube.Format) bool { return f.AudioTrack == nil || f.AudioTrack.AudioIsDefault }
+	for i := range formats {
+		f := &formats[i]
+		switch {
+		case strings.HasPrefix(f.MimeType, "video/mp4") && f.AudioChannels == 0:
+			if min(f.Height, f.Width) <= maxHeight && better(f, picture) {
+				picture = f
 			}
-			err = fs.AddDir("dl.OutputDir")
-			if err != nil {
-				println("error making dir=", err)
+		case strings.HasPrefix(f.MimeType, "audio/mp4") && strings.Contains(f.MimeType, "mp4a"):
+			// A video can have sound in several languages: take the original one.
+			if sound == nil || original(f) && !original(sound) ||
+				original(f) == original(sound) && f.Bitrate > sound.Bitrate {
+				sound = f
 			}
-			return "", err
 		}
-	*/
-	outputFile = filepath.Join(dl.OutputDir, outputFile)
-	//}
+	}
+	if picture == nil {
+		return nil, nil, fmt.Errorf("no mp4 picture of at most %dp", maxHeight)
+	}
+	if sound == nil {
+		return nil, nil, errors.New("no mp4 sound")
+	}
+	return picture, sound, nil
+}
 
-	return outputFile, nil
+// fetch downloads one format of a video, and shows how far it is.
+func fetch(ctx context.Context, client *youtube.Client, video *youtube.Video, format *youtube.Format, what string) ([]byte, error) {
+	stream, size, err := client.GetStreamContext(ctx, video, format)
+	if err != nil {
+		return nil, fmt.Errorf("downloading the %s: %w", what, err)
+	}
+	defer stream.Close()
+	var data bytes.Buffer
+	n, err := io.Copy(&data, io.TeeReader(stream, &progress{what: what, size: size}))
+	fmt.Println()
+	if errors.Is(err, youtube.ErrUnexpectedStatusCode(http.StatusForbidden)) {
+		return nil, fmt.Errorf("YouTube stopped sending the %s after %.1f of %.1f MB. It does this after about one minute of a longer video", what, float64(n)/1e6, float64(size)/1e6)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("downloading the %s: %w", what, err)
+	}
+	if size > 0 && n != size {
+		return nil, fmt.Errorf("downloading the %s: got %d of %d bytes", what, n, size)
+	}
+	return data.Bytes(), nil
+}
+
+// progress shows on one line how much was written to it.
+type progress struct {
+	what       string
+	size, done int64
+}
+
+func (p *progress) Write(b []byte) (int, error) {
+	p.done += int64(len(b))
+	fmt.Printf("\r%-8s %.1f of %.1f MB", p.what, float64(p.done)/1e6, float64(p.size)/1e6)
+	return len(b), nil
+}
+
+var notInFileNames = regexp.MustCompile(`[\x00-\x1f/\\:*?"<>|]+`)
+
+// fileName makes a file name of a video's title.
+func fileName(title, id string) string {
+	name := strings.Join(strings.Fields(notInFileNames.ReplaceAllString(title, " ")), " ")
+	name = strings.TrimLeft(name, ". ")
+	for len(name) > 200 { // file systems allow 255 bytes
+		r := []rune(name)
+		name = string(r[:len(r)-1])
+	}
+	if name == "" {
+		name = id
+	}
+	return name + ".mp4"
 }
